@@ -1,0 +1,11 @@
+[
+  {"nome": "CTCE Belo Horizonte", "tipo": "tratamento", "cidade": "Belo Horizonte", "uf": "MG",
+   "endereco": "Rod. Anel Rodoviário Celso Mello Azevedo, 20901 - Universitário",
+   "lat": -19.866115, "lon": -43.937357, "confianca": "média-alta", "fonte": "pontosbr.com; cepbrasil.org"},
+  {"nome": "CTE São José dos Campos", "tipo": "tratamento", "cidade": "São José dos Campos", "uf": "SP",
+   "endereco": "Rua Wilton Reis Costa, 125 - Eldorado",
+   "lat": -23.26307, "lon": -45.91643, "confianca": "média (ponto da rua)", "fonte": "cepsdobrasil.com.br; guiamapa.com"},
+  {"nome": "AC Bragança Paulista", "tipo": "agencia", "cidade": "Bragança Paulista", "uf": "SP",
+   "endereco": "Av. Antônio Pires Pimentel, 1345 - Jardim Santa Rita de Cássia",
+   "lat": -22.9602849, "lon": -46.5383719, "confianca": "média", "fonte": "applocal.com.br; achacep.com.br"}
+]

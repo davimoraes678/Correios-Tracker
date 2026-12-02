@@ -85,12 +85,96 @@ def _nominatim(q):
     return res
 
 
+def _norm(t):
+    import unicodedata
+    return "".join(c for c in unicodedata.normalize("NFKD", t or "") if not unicodedata.combining(c)).lower().strip()
+
+
+def _kind(un):
+    u = _norm(un)
+    if "tratamento" in u or "ctce" in u or re.search(r"\bcte\b", u):
+        return "tratamento"
+    if "distribui" in u or "cdd" in u:
+        return "cdd"
+    if "agencia" in u or "agf" in u:
+        return "agencia"
+    return ""
+
+
+def _load_unidades():
+    try:
+        with open(os.path.join(BASE, "unidades.json"), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return []
+
+
+UNIDADES = _load_unidades()
+
+
+def _tabela(cidade, uf, kind):
+    """Tabela própria (unidades.json): a fonte mais confiável, com pontos conferidos."""
+    for u in UNIDADES:
+        if _norm(u["cidade"]) == _norm(cidade) and u["uf"].upper() == uf and (not kind or u["tipo"] == kind):
+            return [u["lat"], u["lon"]]
+    return None
+
+
+def _overpass(cidade, uf, kind):
+    """Procura a unidade dos Correios no OpenStreetMap (Overpass) num raio de 20 km da cidade."""
+    if not kind:
+        return None
+    c = _nominatim(f"{cidade}, {uf}, Brasil")
+    if not c:
+        return None
+    key = f"overpass|{_norm(cidade)}|{uf}"
+    with _lock:
+        els = _geo.get(key)
+    if els is None:
+        q = ('[out:json][timeout:25];('
+             f'nwr["amenity"~"^(post_office|post_depot)$"](around:20000,{c[0]},{c[1]});'
+             f'nwr["operator"~"Correios|EBCT",i](around:20000,{c[0]},{c[1]}););out center tags;')
+        try:
+            r = requests.post("https://overpass-api.de/api/interpreter", data={"data": q}, headers=UA, timeout=30)
+            if r.status_code != 200:
+                return None
+            els = []
+            for e in r.json().get("elements", []):
+                t = e.get("tags", {})
+                pt = (e.get("lat"), e.get("lon")) if "lat" in e else ((e.get("center") or {}).get("lat"), (e.get("center") or {}).get("lon"))
+                blob = _norm(" ".join([t.get("name", ""), t.get("operator", ""), t.get("brand", "")]))
+                if pt[0] is not None and ("correio" in blob or "ebct" in blob or "ctce" in blob):
+                    els.append({"n": _norm(t.get("name", "")), "a": t.get("amenity", ""), "p": [pt[0], pt[1]]})
+        except (requests.RequestException, ValueError):
+            return None
+        with _lock:
+            _geo[key] = els
+            try:
+                with open(GEO_FILE, "w", encoding="utf-8") as f:
+                    json.dump(_geo, f, ensure_ascii=False)
+            except OSError:
+                pass
+    pick = {
+        "tratamento": lambda e: re.search(r"ctce|\bcte\b|tratamento|triagem", e["n"]),
+        "cdd": lambda e: e["a"] == "post_depot" or re.search(r"\bcdd\b|distribui|domicili", e["n"]),
+        "agencia": lambda e: e["a"] == "post_office" and not re.search(r"ctce|\bcte\b|\bcdd\b", e["n"]),
+    }[kind]
+    for e in els:
+        if pick(e):
+            return e["p"]
+    return None
+
+
 def locate(p):
-    """(coord, preciso). Tenta a própria unidade dos Correios; senão cai para a cidade."""
+    """(coord, preciso). Ordem: tabela própria -> OpenStreetMap (Overpass) -> busca por nome -> cidade."""
     if not p:
         return None, False
     cidade, uf, un = p.get("cidade", ""), p.get("uf", ""), (p.get("unidade") or "").lower()
     if cidade:
+        kind = _kind(un)
+        hit = _tabela(cidade, uf, kind) or _overpass(cidade, uf, kind)
+        if hit:
+            return hit, True
         if "tratamento" in un:
             qs = [f"Centro de Tratamento de Cartas e Encomendas, {cidade}, {uf}, Brasil",
                   f"Correios Unidade de Tratamento, {cidade}, {uf}, Brasil"]

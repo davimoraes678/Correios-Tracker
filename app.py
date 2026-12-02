@@ -1,9 +1,9 @@
 """Rastreio Correios no mapa — backend.
 
-Provedores (escolhidos por variável de ambiente):
-  PACOTEVICIO_KEY -> API PacoteVício (pacotevicio.dev), funciona para qualquer código
+Fontes (variável de ambiente):
+  PACOTEVICIO_KEY -> API PacoteVício (pacotevicio.dev), qualquer código
   CORREIOS_TOKEN  -> API oficial dos Correios (só objetos do seu contrato)
-  (nenhum)        -> modo DEMO com dados fictícios
+  (nenhuma)       -> modo DEMO com dados fictícios
 """
 import json
 import os
@@ -13,17 +13,16 @@ import time
 from datetime import datetime, timedelta
 
 import requests
-from flask import Flask, jsonify, send_from_directory
+from flask import Flask, jsonify, request, send_from_directory
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 app = Flask(__name__, static_folder=os.path.join(BASE, "static"))
 
 CODE_RE = re.compile(r"^[A-Z]{2}\d{9}[A-Z]{2}$")
-UA = {"User-Agent": "rastreio-mapa/1.0 (projeto pessoal)"}
+UA = {"User-Agent": "rastreio-mapa/1.1 (projeto pessoal)"}
 GEO_FILE = os.path.join(BASE, "geocache.json")
-TRACK_TTL = 30  # segundos de cache por código, para não sobrecarregar a fonte
+TRACK_TTL = 30
 
-# Fallback: capital de cada UF, usada se a geocodificação falhar
 UF_COORDS = {
     "AC": (-9.97, -67.81), "AL": (-9.67, -35.74), "AP": (0.03, -51.07), "AM": (-3.12, -60.02),
     "BA": (-12.97, -38.50), "CE": (-3.73, -38.52), "DF": (-15.79, -47.88), "ES": (-20.32, -40.34),
@@ -51,12 +50,10 @@ def _load_geo():
 _geo = _load_geo()
 
 
-def geocode(cidade, uf):
+def _nominatim(q):
+    """Devolve [lat, lon, nome] ou None. Resultado (inclusive 'não achou') fica em cache."""
     global _last_geo
-    cidade, uf = (cidade or "").strip().title(), (uf or "").strip().upper()
-    if not cidade and uf not in UF_COORDS:
-        return None
-    key = f"{cidade}|{uf}"
+    key = q.lower()
     with _lock:
         if key in _geo:
             return _geo[key]
@@ -64,84 +61,107 @@ def geocode(cidade, uf):
         if wait > 0:
             time.sleep(wait)
         _last_geo = time.time()
-    result = None
+    res, ok = None, False
     try:
         r = requests.get(
             "https://nominatim.openstreetmap.org/search",
-            params={"q": f"{cidade}, {uf}, Brasil", "format": "json", "limit": 1, "countrycodes": "br"},
+            params={"q": q, "format": "json", "limit": 1, "countrycodes": "br"},
             headers=UA, timeout=8,
         )
         data = r.json()
+        ok = r.status_code == 200
         if data:
-            result = [float(data[0]["lat"]), float(data[0]["lon"])]
+            res = [float(data[0]["lat"]), float(data[0]["lon"]), data[0].get("display_name", "")]
     except (requests.RequestException, ValueError, KeyError):
         pass
-    if result is None and uf in UF_COORDS:
-        result = list(UF_COORDS[uf])  # aproximado; não grava no cache
-        return result
-    if result:
+    if ok:  # só guarda se a consulta funcionou (falha de rede não vira "não achou")
         with _lock:
-            _geo[key] = result
+            _geo[key] = res
             try:
                 with open(GEO_FILE, "w", encoding="utf-8") as f:
                     json.dump(_geo, f, ensure_ascii=False)
             except OSError:
                 pass
-    return result
+    return res
 
 
-# ---------- provedores ----------
-def _place(cidade, uf):
-    return {"cidade": (cidade or "").strip(), "uf": (uf or "").strip().upper()}
+def locate(p):
+    """(coord, preciso). Tenta a própria unidade dos Correios; senão cai para a cidade."""
+    if not p:
+        return None, False
+    cidade, uf, un = p.get("cidade", ""), p.get("uf", ""), (p.get("unidade") or "").lower()
+    if cidade:
+        if "tratamento" in un:
+            qs = [f"Centro de Tratamento de Cartas e Encomendas, {cidade}, {uf}, Brasil",
+                  f"Correios Unidade de Tratamento, {cidade}, {uf}, Brasil"]
+        else:
+            qs = [f"Correios, {cidade}, {uf}, Brasil"]
+        for q in qs:
+            r = _nominatim(q)
+            if r and "correio" in r[2].lower():   # só aceita se for mesmo um lugar dos Correios
+                return r[:2], True
+        r = _nominatim(f"{cidade}, {uf}, Brasil")
+        if r:
+            return r[:2], False
+    if uf in UF_COORDS:
+        return list(UF_COORDS[uf]), False
+    return None, False
 
 
-def fetch_correios(code, token):
-    r = requests.get(
-        f"https://api.correios.com.br/srorastro/v1/objetos/{code}",
-        params={"resultado": "T"},
-        headers={**UA, "Authorization": f"Bearer {token}"}, timeout=15,
-    )
-    r.raise_for_status()
-    obj = (r.json().get("objetos") or [{}])[0]
-    if "eventos" not in obj:
-        return []
-    out = []
-    for e in obj["eventos"]:
-        end = (e.get("unidade") or {}).get("endereco") or {}
-        dst = (e.get("unidadeDestino") or {}).get("endereco") or {}
-        out.append({
-            "data": e.get("dtHrCriado"),
-            "status": e.get("descricao", ""),
-            "local": _place(end.get("cidade"), end.get("uf")),
-            "destino": _place(dst.get("cidade"), dst.get("uf")) if dst.get("cidade") else None,
-        })
-    return out
+def final_dest(cep):
+    """Destino final a partir do CEP do destinatário (BrasilAPI)."""
+    cep = re.sub(r"\D", "", cep or "")
+    if len(cep) != 8:
+        return None
+    try:
+        r = requests.get(f"https://brasilapi.com.br/api/cep/v2/{cep}", headers=UA, timeout=8)
+        if r.status_code != 200:
+            return None
+        d = r.json()
+    except (requests.RequestException, ValueError):
+        return None
+    c = (d.get("location") or {}).get("coordinates") or {}
+    coord = None
+    if c.get("latitude") and c.get("longitude"):
+        coord = [float(c["latitude"]), float(c["longitude"])]
+    if not coord:
+        coord, _ = locate({"cidade": d.get("city", ""), "uf": d.get("state", "")})
+    label = ", ".join(x for x in [d.get("street"), d.get("neighborhood"), d.get("city"), d.get("state")] if x)
+    return {"label": label, "coord": coord} if coord else None
+
+
+# ---------- fontes de rastreio ----------
+def _place(cidade, uf, unidade=""):
+    return {"cidade": (cidade or "").strip(), "uf": (uf or "").strip().upper(),
+            "unidade": (unidade or "").strip()}
 
 
 _CIDADE_UF = re.compile(r"([^/\-]+?)\s*[/\-]\s*([A-Z]{2})\s*$")
 
 
 def _to_place(v):
-    """Aceita dict {city, state} ou texto 'Cidade/UF'; devolve None se vazio."""
+    """Aceita dict {city, state, facility} ou texto 'Unidade, Cidade - UF'."""
     if isinstance(v, dict):
-        return _place(v.get("city"), v.get("state")) if v.get("city") or v.get("state") else None
+        if v.get("city") or v.get("state"):
+            return _place(v.get("city"), v.get("state"), v.get("facility"))
+        return None
     if isinstance(v, str):
-        m = _CIDADE_UF.search(v.strip())
-        return _place(m.group(1), m.group(2)) if m else None
+        unidade, _, resto = v.partition(",")
+        if not resto:
+            unidade, resto = "", v
+        m = _CIDADE_UF.search(resto.strip())
+        return _place(m.group(1), m.group(2), unidade) if m else None
     return None
 
 
 def fetch_pacotevicio(code, key):
-    """PacoteVício: GET /v1/track/{codigo}, header X-API-Key. Eventos vêm do mais antigo ao mais novo."""
-    r = requests.get(
-        f"https://api.pacotevicio.dev/v1/track/{code}",
-        headers={**UA, "X-API-Key": key}, timeout=15,
-    )
+    r = requests.get(f"https://api.pacotevicio.dev/v1/track/{code}",
+                     headers={**UA, "X-API-Key": key}, timeout=15)
     if r.status_code == 404:
         return []
     r.raise_for_status()
     out = []
-    for e in reversed(r.json().get("events", [])):   # devolvemos do mais novo ao mais antigo
+    for e in reversed(r.json().get("events", [])):   # mais novo primeiro
         out.append({
             "data": e.get("timestamp"),
             "status": e.get("description") or e.get("courier_status_label") or "",
@@ -151,21 +171,39 @@ def fetch_pacotevicio(code, key):
     return out
 
 
+def fetch_correios(code, token):
+    r = requests.get(f"https://api.correios.com.br/srorastro/v1/objetos/{code}",
+                     params={"resultado": "T"},
+                     headers={**UA, "Authorization": f"Bearer {token}"}, timeout=15)
+    r.raise_for_status()
+    obj = (r.json().get("objetos") or [{}])[0]
+    out = []
+    for e in obj.get("eventos", []):
+        u, ud = e.get("unidade") or {}, e.get("unidadeDestino") or {}
+        end, dst = u.get("endereco") or {}, ud.get("endereco") or {}
+        out.append({
+            "data": e.get("dtHrCriado"), "status": e.get("descricao", ""),
+            "local": _place(end.get("cidade"), end.get("uf"), u.get("tipo")),
+            "destino": _place(dst.get("cidade"), dst.get("uf"), ud.get("tipo")) if dst.get("cidade") else None,
+        })
+    return out
+
+
 def fetch_demo(code):
-    """Pacote fictício: SP -> Campinas -> em trânsito para Belo Horizonte."""
     now = datetime.now()
     iso = lambda h: (now - timedelta(hours=h)).isoformat(timespec="seconds")
-    sp, cp, bh = _place("São Paulo", "SP"), _place("Campinas", "SP"), _place("Belo Horizonte", "MG")
+    sjc = _place("São José dos Campos", "SP", "Unidade de Tratamento")
+    bh = _place("Belo Horizonte", "MG", "Unidade de Tratamento")
+    bp = _place("Bragança Paulista", "SP", "Agência dos Correios")
     return [
-        {"data": iso(3), "status": "Objeto encaminhado", "local": cp, "destino": bh},
-        {"data": iso(12), "status": "Objeto em transferência", "local": sp, "destino": cp},
-        {"data": iso(30), "status": "Objeto postado", "local": sp, "destino": None},
+        {"data": iso(3), "status": "Objeto em transferência", "local": sjc, "destino": bh},
+        {"data": iso(12), "status": "Objeto em transferência", "local": bp, "destino": sjc},
+        {"data": iso(30), "status": "Objeto postado", "local": bp, "destino": None},
     ]
 
 
 def get_events(code):
-    pv = os.getenv("PACOTEVICIO_KEY")
-    token = os.getenv("CORREIOS_TOKEN")
+    pv, token = os.getenv("PACOTEVICIO_KEY"), os.getenv("CORREIOS_TOKEN")
     if pv:
         return "pacotevicio", fetch_pacotevicio(code, pv)
     if token:
@@ -184,8 +222,9 @@ def track(code):
     code = code.strip().upper()
     if not CODE_RE.match(code):
         return jsonify(erro="Código inválido. Formato esperado: AA123456789BR"), 400
+    cep = re.sub(r"\D", "", request.args.get("cep", ""))[:8]
 
-    hit = _track_cache.get(code)
+    hit = _track_cache.get((code, cep))
     if hit and time.time() - hit[0] < TRACK_TTL:
         return jsonify(hit[1])
 
@@ -195,16 +234,15 @@ def track(code):
         return jsonify(erro=f"Falha ao consultar a fonte de rastreio: {exc}"), 502
 
     for ev in eventos:
-        loc = ev["local"]
-        ev["coord"] = geocode(loc["cidade"], loc["uf"]) if loc["cidade"] or loc["uf"] else None
+        ev["coord"], ev["preciso"] = locate(ev["local"]) if ev["local"]["cidade"] or ev["local"]["uf"] else (None, False)
         if ev.get("destino"):
-            ev["destino"]["coord"] = geocode(ev["destino"]["cidade"], ev["destino"]["uf"])
+            ev["destino"]["coord"], ev["destino"]["preciso"] = locate(ev["destino"])
 
     payload = {
-        "codigo": code, "fonte": fonte, "eventos": eventos,
+        "codigo": code, "fonte": fonte, "eventos": eventos, "final": final_dest(cep),
         "entregue": any("entregue" in e["status"].lower() for e in eventos),
     }
-    _track_cache[code] = (time.time(), payload)
+    _track_cache[(code, cep)] = (time.time(), payload)
     return jsonify(payload)
 
 

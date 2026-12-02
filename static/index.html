@@ -15,8 +15,10 @@
   aside { padding:20px; overflow-y:auto; background:var(--card); border-right:1px solid var(--line); }
   h1 { font-size:20px; margin:0 0 4px; }
   .sub { color:var(--muted); margin:0 0 16px; font-size:13px; }
-  form { display:flex; gap:8px; }
-  input { flex:1; padding:10px 12px; border:1px solid var(--line); border-radius:8px; font:inherit; text-transform:uppercase; background:var(--bg); color:var(--ink); }
+  form { display:flex; gap:8px; flex-wrap:wrap; }
+  input { flex:1; min-width:0; padding:10px 12px; border:1px solid var(--line); border-radius:8px; font:inherit; background:var(--bg); color:var(--ink); }
+  #code { text-transform:uppercase; }
+  #cep { flex-basis:100%; }
   button { padding:10px 16px; border:0; border-radius:8px; background:var(--accent); color:#fff; font:inherit; font-weight:600; cursor:pointer; }
   #msg { margin:12px 0 0; font-size:13px; color:var(--muted); min-height:18px; }
   #msg.err { color:#d33; }
@@ -29,11 +31,12 @@
   li:first-child::before { background:var(--accent); }
   li b { display:block; }
   li small { color:var(--muted); }
+  .legend { font-size:12px; color:var(--muted); margin:12px 0 0; }
   #map { height:100%; }
   .pkg { font-size:26px; filter:drop-shadow(0 2px 3px rgba(0,0,0,.4)); }
   .pkg.pulse { animation:pulse 1.6s ease-in-out infinite; }
   @keyframes pulse { 50% { transform:scale(1.25); } }
-  @media (max-width:760px) { body { grid-template-columns:1fr; grid-template-rows:auto 55vh; height:auto; } #map { height:55vh; } }
+  @media (max-width:760px) { body { grid-template-columns:1fr; grid-template-rows:auto 60vh; height:auto; } #map { height:60vh; } }
 </style>
 </head>
 <body>
@@ -43,60 +46,78 @@
   <form id="form">
     <input id="code" placeholder="AA123456789BR" maxlength="13" autocomplete="off" required>
     <button>Rastrear</button>
+    <input id="cep" placeholder="CEP do destino final (opcional)" inputmode="numeric" maxlength="9" autocomplete="off">
   </form>
   <p id="msg"></p>
   <div id="status"></div>
   <ol id="timeline"></ol>
-  <p class="sub" style="margin-top:24px">Dados de rastreio por <a href="https://pacotevicio.dev" target="_blank" rel="noopener">PacoteVício</a></p>
+  <p class="legend">● ponto no local dos Correios &nbsp; ○ aproximado (centro da cidade) &nbsp; 🏢 próxima unidade &nbsp; 🏠 destino final &nbsp; - - trajeto restante</p>
+  <p class="sub" style="margin-top:16px">Dados de rastreio por <a href="https://pacotevicio.dev" target="_blank" rel="noopener">PacoteVício</a></p>
 </aside>
 <div id="map"></div>
 
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
-const REFRESH_MS = 60000;      // consulta a cada 60 s
-const SPEED_KMH = 55;          // velocidade média usada na projeção
+const REFRESH_MS = 60000;   // consulta a cada 60 s
+const SPEED_KMH = 55;       // velocidade média usada na projeção
 const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
 const map = L.map('map').setView([-15.8, -47.9], 4);
-L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-  maxZoom: 18, attribution: '© OpenStreetMap'
-}).addTo(map);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 18, attribution: '© OpenStreetMap' }).addTo(map);
 const layer = L.layerGroup().addTo(map);
 
-let current = null, pollTimer = null, animTimer = null, countdown = 0, fitted = false;
+let current = null, pollTimer = null, animTimer = null, countdown = 0, fitted = false, renderId = 0;
 
-const km = (a, b) => {                       // distância haversine
+const km = (a, b) => {
   const r = Math.PI / 180, R = 6371;
   const dLat = (b[0]-a[0])*r, dLon = (b[1]-a[1])*r;
   const h = Math.sin(dLat/2)**2 + Math.cos(a[0]*r)*Math.cos(b[0]*r)*Math.sin(dLon/2)**2;
   return 2 * R * Math.asin(Math.sqrt(h));
 };
 const lerp = (a, b, t) => [a[0] + (b[0]-a[0])*t, a[1] + (b[1]-a[1])*t];
-const fmtPlace = p => p && (p.cidade || p.uf) ? [p.cidade, p.uf].filter(Boolean).join(' - ') : 'Local não informado';
-const fmtDate = s => s ? new Date(s).toLocaleString('pt-BR', {dateStyle:'short', timeStyle:'short'}) : '';
-const pkgIcon = pulse => L.divIcon({className:'', html:`<div class="pkg ${pulse?'pulse':''}">📦</div>`, iconSize:[30,30], iconAnchor:[15,15]});
+const pathLen = p => p.slice(1).reduce((s, q, i) => s + km(p[i], q), 0);
+function pointAt(p, d) {                       // ponto a d km do início do trajeto
+  for (let i = 1; i < p.length; i++) {
+    const s = km(p[i-1], p[i]);
+    if (d <= s || i === p.length - 1) return lerp(p[i-1], p[i], s ? Math.min(1, d / s) : 0);
+    d -= s;
+  }
+  return p[0];
+}
+const roadCache = {};
+async function road(a, b) {                    // trajeto por estradas (OSRM); se falhar, linha reta
+  const k = a + '|' + b;
+  if (roadCache[k]) return roadCache[k];
+  try {
+    const r = await fetch(`https://router.project-osrm.org/route/v1/driving/${a[1]},${a[0]};${b[1]},${b[0]}?overview=full&geometries=geojson`);
+    const j = await r.json();
+    return roadCache[k] = j.routes[0].geometry.coordinates.map(c => [c[1], c[0]]);
+  } catch { return [a, b]; }
+}
 
+const place = p => p && (p.cidade || p.uf) ? [p.unidade, [p.cidade, p.uf].filter(Boolean).join(' - ')].filter(Boolean).join(', ') : 'Local não informado';
+const fmtDate = s => s ? new Date(s).toLocaleString('pt-BR', {dateStyle:'short', timeStyle:'short'}) : '';
+const emoji = (e, anchor) => L.divIcon({className:'', html:`<div class="pkg">${e}</div>`, iconSize:[30,30], iconAnchor: anchor || [15,15]});
 function setMsg(text, err) { $('msg').textContent = text; $('msg').className = err ? 'err' : ''; }
 
-async function track(code) {
+async function track(code, cep) {
   try {
-    const r = await fetch('/api/track/' + encodeURIComponent(code));
+    const r = await fetch(`/api/track/${encodeURIComponent(code)}?cep=${encodeURIComponent(cep || '')}`);
     const data = await r.json();
     if (!r.ok) throw new Error(data.erro || 'Erro ao consultar');
     current = data;
-    render();
-    setMsg(`Fonte: ${data.fonte === 'demo' ? 'DEMO (dados fictícios)' : data.fonte}. Atualizado às ${new Date().toLocaleTimeString('pt-BR')}.`);
-  } catch (e) {
-    setMsg(e.message, true);
-  }
+    setMsg(msgText());
+    await render();
+  } catch (e) { setMsg(e.message, true); }
   countdown = REFRESH_MS / 1000;
 }
 
-function render() {
-  const evs = [...current.eventos].sort((a, b) => new Date(a.data) - new Date(b.data));  // antigo → novo
+async function render() {
+  const my = ++renderId;
+  const evs = [...current.eventos].sort((a, b) => new Date(a.data) - new Date(b.data));
   const last = evs[evs.length - 1];
 
-  // status + linha do tempo (texto via textContent: dados externos nunca viram HTML)
   $('status').innerHTML = '';
   if (last) {
     const b = document.createElement('span');
@@ -109,69 +130,92 @@ function render() {
     const li = document.createElement('li');
     const t = document.createElement('b'); t.textContent = e.status;
     const s = document.createElement('small');
-    s.textContent = `${fmtPlace(e.local)}${e.destino ? ' → ' + fmtPlace(e.destino) : ''} · ${fmtDate(e.data)}`;
+    s.textContent = `${place(e.local)}${e.destino ? ' → ' + place(e.destino) : ''} · ${fmtDate(e.data)}`;
     li.append(t, s); $('timeline').append(li);
   });
-  if (!evs.length) setMsg('Nenhum evento encontrado para este código ainda.', true);
+  if (!evs.length) { setMsg('Nenhum evento encontrado para este código ainda.', true); return; }
 
-  // mapa
+  // ---- trajeto já percorrido
+  const stage = [];
   layer.clearLayers();
   const pts = evs.filter(e => e.coord);
   const path = [];
-  pts.forEach(e => { if (!path.length || km(path[path.length-1], e.coord) > 1) path.push(e.coord); });
-  if (path.length > 1) L.polyline(path, {color:'#0b5fff', weight:3, opacity:.8}).addTo(layer);
-  pts.forEach(e => L.circleMarker(e.coord, {radius:6, color:'#0b5fff', fillColor:'#fff', fillOpacity:1, weight:2})
-    .bindPopup(`<b></b><br><small></small>`.replace('<b></b>', '<b>' + esc(e.status) + '</b>').replace('<small></small>', '<small>' + esc(fmtPlace(e.local) + ' · ' + fmtDate(e.data)) + '</small>'))
+  pts.forEach(e => { if (!path.length || km(path[path.length-1], e.coord) > 0.3) path.push(e.coord); });
+  if (path.length > 1) L.polyline(path, {color:'#0b5fff', weight:3, opacity:.85}).addTo(layer);
+  pts.forEach(e => L.circleMarker(e.coord, {
+      radius: 7, color:'#0b5fff', weight:2, fillColor: e.preciso ? '#0b5fff' : '#fff', fillOpacity: 1})
+    .bindPopup(`<b>${esc(e.status)}</b><br>${esc(place(e.local))}<br><small>${esc(fmtDate(e.data))}${e.preciso ? '' : ' · localização aproximada (cidade)'}</small>`)
     .addTo(layer));
 
+  const here = last && last.coord;
+  if (!here) return;
   clearInterval(animTimer);
-  const lastPt = last && last.coord;
-  if (!lastPt) return;
-  const dest = !current.entregue && last.destino && last.destino.coord;
 
-  if (dest) {   // em trânsito: projeta a posição entre a última unidade e o destino
-    L.polyline([lastPt, dest], {color:'#0b5fff', weight:2, dashArray:'6 8', opacity:.6}).addTo(layer);
-    L.marker(dest, {icon: L.divIcon({className:'', html:'<div class="pkg">🏁</div>', iconSize:[30,30], iconAnchor:[6,26]})})
-      .bindPopup('Próximo destino: ' + esc(fmtPlace(last.destino))).addTo(layer);
-    const total = km(lastPt, dest), t0 = new Date(last.data).getTime();
-    const marker = L.marker(lastPt, {icon: pkgIcon(true), zIndexOffset: 1000}).addTo(layer);
+  // ---- trajeto restante: posição atual → próxima unidade → destino final
+  const next = !current.entregue && last.destino && last.destino.coord ? last.destino : null;
+  const fin = !current.entregue && current.final && current.final.coord ? current.final : null;
+  let leg1 = null;
+  if (next) {
+    leg1 = await road(here, next.coord);
+    if (my !== renderId) return;
+    L.polyline(leg1, {color:'#0b5fff', weight:3, dashArray:'8 8', opacity:.7}).addTo(layer);
+    L.marker(next.coord, {icon: emoji('🏢', [15,26])})
+      .bindPopup(`<b>Próxima unidade</b><br>${esc(place(last.destino))}${next.preciso ? '' : '<br><small>localização aproximada (cidade)</small>'}`).addTo(layer);
+  }
+  if (fin) {
+    const from = next ? next.coord : here;
+    const leg2 = await road(from, fin.coord);
+    if (my !== renderId) return;
+    L.polyline(leg2, {color:'#e08a00', weight:3, dashArray:'4 10', opacity:.8}).addTo(layer);
+    L.marker(fin.coord, {icon: emoji('🏠', [15,26])})
+      .bindPopup(`<b>Destino final</b><br>${esc(fin.label)}`).addTo(layer);
+  }
+
+  // ---- marcador do pacote (andando pelo trecho até a próxima unidade)
+  if (leg1) {
+    const total = pathLen(leg1), t0 = new Date(last.data).getTime();
+    const marker = L.marker(here, {icon: L.divIcon({className:'', html:'<div class="pkg pulse">📦</div>', iconSize:[30,30], iconAnchor:[15,15]}), zIndexOffset:1000}).addTo(layer);
     const tick = () => {
-      const hours = (Date.now() - t0) / 3.6e6;
-      const prog = total > 0 ? Math.min(0.95, Math.max(0, hours * SPEED_KMH / total)) : 0;
-      marker.setLatLng(lerp(lastPt, dest, prog));
-      marker.bindTooltip(`Posição estimada · ${Math.round(prog*100)}% do trecho até ${fmtPlace(last.destino)}`);
+      const d = Math.min(total * 0.95, Math.max(0, (Date.now() - t0) / 3.6e6 * SPEED_KMH));
+      marker.setLatLng(pointAt(leg1, d));
+      marker.bindTooltip(`Posição estimada · ${Math.round(d / total * 100)}% do trecho até ${last.destino.cidade}`);
     };
     tick(); animTimer = setInterval(tick, 1000);
   } else {
-    L.marker(lastPt, {icon: pkgIcon(!current.entregue), zIndexOffset: 1000})
-      .bindTooltip(current.entregue ? 'Entregue' : 'Última posição registrada').addTo(layer);
+    L.marker(here, {icon: emoji('📦'), zIndexOffset:1000}).bindTooltip(current.entregue ? 'Entregue' : 'Última posição registrada').addTo(layer);
   }
 
-  const bounds = L.latLngBounds([...path, ...(dest ? [dest] : [])]);
-  if (!fitted) { map.fitBounds(bounds.pad(0.25), {maxZoom: 9}); fitted = true; }
+  if (!fitted) {
+    const all = [...path, ...(next ? [next.coord] : []), ...(fin ? [fin.coord] : [])];
+    map.fitBounds(L.latLngBounds(all).pad(0.2), {maxZoom: 13});
+    fitted = true;
+  }
 }
 
-const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const msgText = () => `Fonte: ${current.fonte === 'demo' ? 'DEMO (dados fictícios)' : current.fonte}. Próxima consulta em ${countdown}s.`;
 
-function start(code) {
-  code = code.trim().toUpperCase();
-  localStorage.setItem('ultimoCodigo', code);
-  fitted = false;
-  clearInterval(pollTimer);
+function start(code, cep) {
+  code = code.trim().toUpperCase(); cep = (cep || '').trim();
+  localStorage.setItem('ultimoCodigo', code); localStorage.setItem('ultimoCep', cep);
+  fitted = false; clearInterval(pollTimer);
   setMsg('Consultando…');
-  track(code);
+  track(code, cep);
   pollTimer = setInterval(() => {
     countdown -= 1;
-    if (countdown <= 0) track(code);
-    else if (current) setMsg(setMsgText());
+    if (countdown <= 0) track(code, cep);
+    else if (current) setMsg(msgText());
   }, 1000);
 }
-const setMsgText = () => `Fonte: ${current.fonte === 'demo' ? 'DEMO (dados fictícios)' : current.fonte}. Próxima consulta em ${countdown}s.`;
 
-$('form').addEventListener('submit', e => { e.preventDefault(); start($('code').value); });
+$('form').addEventListener('submit', e => { e.preventDefault(); start($('code').value, $('cep').value); });
 
-const initial = new URLSearchParams(location.search).get('codigo') || localStorage.getItem('ultimoCodigo');
-if (initial) { $('code').value = initial.toUpperCase(); start(initial); }
+const qs = new URLSearchParams(location.search);
+const initial = qs.get('codigo') || localStorage.getItem('ultimoCodigo');
+if (initial) {
+  $('code').value = initial.toUpperCase();
+  $('cep').value = qs.get('cep') || localStorage.getItem('ultimoCep') || '';
+  start(initial, $('cep').value);
+}
 </script>
 </body>
 </html>

@@ -168,7 +168,7 @@ async function render() {
     if (my !== renderId) return;
     L.polyline(leg2, {color:'#e08a00', weight:3, dashArray:'4 10', opacity:.8}).addTo(layer);
     L.marker(fin.coord, {icon: emoji('🏠', [15,26])})
-      .bindPopup(`<b>Destino final</b><br>${esc(fin.label)}`).addTo(layer);
+      .bindPopup(`<b>Destino final</b><br>${esc(fin.label)}${fin.preciso ? '' : '<br><small>localização aproximada (centro do bairro/cidade)</small>'}`).addTo(layer);
   }
 
   // ---- marcador do pacote (andando pelo trecho até a próxima unidade)

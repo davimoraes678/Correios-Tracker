@@ -108,8 +108,16 @@ def locate(p):
     return None, False
 
 
+def _km(a, b):
+    from math import asin, cos, radians, sin, sqrt
+    la1, lo1, la2, lo2 = map(radians, (a[0], a[1], b[0], b[1]))
+    h = sin((la2 - la1) / 2) ** 2 + cos(la1) * cos(la2) * sin((lo2 - lo1) / 2) ** 2
+    return 12742 * asin(sqrt(h))
+
+
 def final_dest(cep):
-    """Destino final a partir do CEP do destinatário (BrasilAPI)."""
+    """Destino final a partir do CEP (BrasilAPI). As coordenadas da BrasilAPI às vezes caem no
+    bairro errado, então todo ponto é conferido contra o bairro/cidade antes de ser aceito."""
     cep = re.sub(r"\D", "", cep or "")
     if len(cep) != 8:
         return None
@@ -120,14 +128,32 @@ def final_dest(cep):
         d = r.json()
     except (requests.RequestException, ValueError):
         return None
+    rua, bairro = d.get("street") or "", d.get("neighborhood") or ""
+    cidade, uf = d.get("city") or "", d.get("state") or ""
+    label = ", ".join(x for x in [rua, bairro, cidade, uf] if x)
+
+    city_pt, _ = locate({"cidade": cidade, "uf": uf})
+    bairro_r = _nominatim(f"{bairro}, {cidade}, {uf}, Brasil") if bairro else None
+    bairro_pt = bairro_r[:2] if bairro_r and (not city_pt or _km(bairro_r[:2], city_pt) < 30) else None
+    ref, raio = (bairro_pt, 5) if bairro_pt else (city_pt, 30)   # ponto aceito só se cair perto disso
+
+    def ok(p):
+        return p and (not ref or _km(p, ref) <= raio)
+
+    cands = []
+    if rua:
+        for q in (f"{rua}, {bairro}, {cidade}, {uf}, Brasil", f"{rua}, {cidade}, {uf}, Brasil"):
+            r2 = _nominatim(q)
+            if r2:
+                cands.append(r2[:2])
     c = (d.get("location") or {}).get("coordinates") or {}
-    coord = None
     if c.get("latitude") and c.get("longitude"):
-        coord = [float(c["latitude"]), float(c["longitude"])]
-    if not coord:
-        coord, _ = locate({"cidade": d.get("city", ""), "uf": d.get("state", "")})
-    label = ", ".join(x for x in [d.get("street"), d.get("neighborhood"), d.get("city"), d.get("state")] if x)
-    return {"label": label, "coord": coord} if coord else None
+        cands.append([float(c["latitude"]), float(c["longitude"])])
+    for p in cands:
+        if ok(p):
+            return {"label": label, "coord": p, "preciso": True}
+    fallback = bairro_pt or city_pt
+    return {"label": label, "coord": fallback, "preciso": False} if fallback else None
 
 
 # ---------- fontes de rastreio ----------
